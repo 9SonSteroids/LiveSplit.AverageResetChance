@@ -44,6 +44,7 @@ namespace LiveSplit.AverageResetChance
         private readonly List<LayoutSnapshotEntry> _lastLayoutSnapshot;
         private readonly List<bool> _scratchIsAvgCol;
         private readonly List<bool> _scratchUseCumCol;
+        private readonly List<bool> _scratchIsPureDeltaCol;
         private IRun _cachedSegMapRun;
         private int _cachedSegMapCount;
         private readonly Dictionary<ISegment, int> _segIndexMap;
@@ -100,6 +101,7 @@ namespace LiveSplit.AverageResetChance
             _lastLayoutSnapshot = new List<LayoutSnapshotEntry>();
             _scratchIsAvgCol = new List<bool>();
             _scratchUseCumCol = new List<bool>();
+            _scratchIsPureDeltaCol = new List<bool>();
             _segIndexMap = new Dictionary<ISegment, int>();
         }
 
@@ -455,13 +457,16 @@ namespace LiveSplit.AverageResetChance
 
             _scratchIsAvgCol.Clear();
             _scratchUseCumCol.Clear();
+            _scratchIsPureDeltaCol.Clear();
 
+            bool hasAverageTimeCol = false;
             foreach (object colObj in colsEnum)
             {
                 if (colObj == null)
                 {
                     _scratchIsAvgCol.Add(false);
                     _scratchUseCumCol.Add(false);
+                    _scratchIsPureDeltaCol.Add(false);
                     continue;
                 }
 
@@ -475,17 +480,42 @@ namespace LiveSplit.AverageResetChance
                 _scratchIsAvgCol.Add(isAvg);
 
                 bool useCum = false;
-                if (_settings.SplitsColumnMode == SplitsResetColumnMode.Cumulative)
-                {
-                    useCum = true;
-                }
-                else if (_settings.SplitsColumnMode == SplitsResetColumnMode.AutoByColumnType && pType != null)
+                bool isPureDelta = false;
+                if (pType != null)
                 {
                     object colTypeVal = pType.GetValue(colObj, null);
                     string colTypeStr = colTypeVal != null ? colTypeVal.ToString() : string.Empty;
-                    useCum = (colTypeStr == "Delta" || colTypeStr == "SplitTime" || colTypeStr == "DeltaorSplitTime");
+                    isPureDelta = (colTypeStr == "Delta" || colTypeStr == "SegmentDelta");
+
+                    if (_settings.SplitsColumnMode == SplitsResetColumnMode.Cumulative)
+                    {
+                        useCum = true;
+                    }
+                    else if (_settings.SplitsColumnMode == SplitsResetColumnMode.AutoByColumnType)
+                    {
+                        useCum = (colTypeStr == "Delta" || colTypeStr == "SplitTime" || colTypeStr == "DeltaorSplitTime");
+                    }
                 }
+                else if (_settings.SplitsColumnMode == SplitsResetColumnMode.Cumulative)
+                {
+                    useCum = true;
+                }
+
                 _scratchUseCumCol.Add(useCum);
+                _scratchIsPureDeltaCol.Add(isPureDelta);
+                if (isAvg && !isPureDelta)
+                    hasAverageTimeCol = true;
+            }
+
+            // When both a Delta column and a Time column show Average Segments, only badge the Time column
+            // to avoid duplicating the same % twice on every row and crushing split names on narrow layouts.
+            if (hasAverageTimeCol)
+            {
+                for (int c = 0; c < _scratchIsAvgCol.Count; c++)
+                {
+                    if (_scratchIsAvgCol[c] && _scratchIsPureDeltaCol[c])
+                        _scratchIsAvgCol[c] = false;
+                }
             }
 
             bool hasAverageHeader = false;
@@ -1196,9 +1226,9 @@ namespace LiveSplit.AverageResetChance
                 return;
 
             const float RightMargin = 5f;
-            const float ColSpacing = 12f;
-            const float ColSafetyPad = 4f;
-            const float NameGap = 6f;
+            const float ColSpacing = 6f;
+            const float ColSafetyPad = 2f;
+            const float NameGap = 4f;
 
             try
             {
@@ -1236,7 +1266,6 @@ namespace LiveSplit.AverageResetChance
                 float[] colRightEdges = new float[maxCols];
                 float curRight = width - RightMargin;
                 float leftmostColX = curRight;
-                bool anyVisibleCol = false;
 
                 for (int c = maxCols - 1; c >= 0; c--)
                 {
@@ -1248,7 +1277,6 @@ namespace LiveSplit.AverageResetChance
                     colRightEdges[c] = curRight;
                     leftmostColX = curRight - w;
                     curRight = leftmostColX - ColSpacing;
-                    anyVisibleCol = true;
                 }
 
                 // 3. Walk Components in order matching ComponentRenderer's exact vertical progression.
@@ -1316,6 +1344,9 @@ namespace LiveSplit.AverageResetChance
                         }
                         else
                         {
+                            float rowLeftmostX = width - RightMargin;
+                            bool rowHasAnyCol = false;
+
                             for (int c = 0; c < row.Labels.Count; c++)
                             {
                                 SimpleLabel lbl = row.Labels[c];
@@ -1326,11 +1357,15 @@ namespace LiveSplit.AverageResetChance
                                 lbl.Width = colWidths[c];
                                 lbl.X = colRightEdges[c] - colWidths[c];
                                 lbl.Draw(g);
+
+                                if (lbl.X < rowLeftmostX)
+                                    rowLeftmostX = lbl.X;
+                                rowHasAnyCol = true;
                             }
 
                             if (!row.IsLabelsHeader && row.NameLabel != null && !string.IsNullOrEmpty(row.NameLabel.Text))
                             {
-                                float rightBound = anyVisibleCol ? (leftmostColX - NameGap) : (width - RightMargin);
+                                float rightBound = rowHasAnyCol ? (rowLeftmostX - NameGap) : (width - RightMargin);
                                 row.NameLabel.Width = Math.Max(0f, rightBound - row.NameLabel.X);
                                 row.NameLabel.Draw(g);
                             }

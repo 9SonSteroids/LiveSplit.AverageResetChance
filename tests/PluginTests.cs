@@ -608,6 +608,7 @@ namespace LiveSplit.AverageResetChance.Tests
             IList splitRows = GetProp(splits, "SplitComponents") as IList;
             AssertTrue(splitRows != null && splitRows.Count > 0, "Splits rows present");
             int badgedRows = 0;
+            float col0LeftWhenPresent = -1f;
             for (int r = 0; r < splitRows.Count; r++)
             {
                 object row = splitRows[r];
@@ -625,6 +626,8 @@ namespace LiveSplit.AverageResetChance.Tests
                         dbg += string.Format(" | col{0}=\"{1}\" (X={2:F1} W={3:F1} AW={4:F1} left={5:F1})", c, lbl.Text, lbl.X, lbl.Width, lbl.ActualWidth, lbl.X + lbl.Width - lbl.ActualWidth);
                     if (lbl != null && !string.IsNullOrEmpty(lbl.Text))
                     {
+                        if (c == 0 && col0LeftWhenPresent < 0f)
+                            col0LeftWhenPresent = lbl.X;
                         AssertTrue(lbl.Width >= lbl.ActualWidth - 0.5f,
                             string.Format("Splits row {0} col {1} truncated: Width={2:F1} < ActualWidth={3:F1} text=\"{4}\"", r, c, lbl.Width, lbl.ActualWidth, lbl.Text));
                         if (leftmostNonEmpty == null)
@@ -638,6 +641,8 @@ namespace LiveSplit.AverageResetChance.Tests
                     }
                     if (lbl != null && lbl.Text != null && lbl.Text.Contains("%"))
                     {
+                        if (pluginBeforeSplits && c == 0)
+                            throw new Exception("Delta col0 should NOT duplicate % badge when SplitTime col1 shows Average: " + lbl.Text);
                         badgedRows++;
                         int pctCount = lbl.Text.Split('%').Length - 1;
                         AssertTrue(pctCount == 1, "Duplicate badge detected in Splits row: " + lbl.Text);
@@ -647,6 +652,12 @@ namespace LiveSplit.AverageResetChance.Tests
                 {
                     AssertTrue(nameLbl.X + nameLbl.Width <= leftmostNonEmpty.X + 0.5f,
                         string.Format("Splits row {0} NameLabel (right={1:F1}) overlaps column (left={2:F1})", r, nameLbl.X + nameLbl.Width, leftmostNonEmpty.X));
+                    // On rows with empty Delta col0, verify NameLabel expands past col0's occupied position!
+                    if (pluginBeforeSplits && labels.Count >= 2 && string.IsNullOrEmpty(((SimpleLabel)labels[0]).Text) && col0LeftWhenPresent > 0f)
+                    {
+                        AssertTrue(nameLbl.X + nameLbl.Width > col0LeftWhenPresent + 1f,
+                            string.Format("Splits row {0} NameLabel did not reclaim empty Delta column space (right={1:F1}, col0Left={2:F1})", r, nameLbl.X + nameLbl.Width, col0LeftWhenPresent));
+                    }
                 }
                 Console.WriteLine(dbg);
             }
@@ -997,10 +1008,18 @@ namespace LiveSplit.AverageResetChance.Tests
             SetProp(ss, "ShowHeader", true);
             SetProp(ss, "HeaderTimes", true);
             SetProp(ss, "HeaderText", true);
+            SetProp(ss, "SectionTimer", true);
             SetProp(ss, "HeaderComparison", "Current Comparison");
             SetProp(ss, "VisualSplitCount", 7);
             SetProp(ss, "AlwaysShowLastSplit", true);
             SetProp(ss, "SeparatorLastSplit", true);
+
+            // Simulate a running run (split 2 active, splits 0 & 1 completed with deltas!)
+            state.CurrentPhase = TimerPhase.Running;
+            state.CurrentSplitIndex = 2;
+            state.AttemptStarted = new AtomicDateTime(DateTime.UtcNow - TimeSpan.FromSeconds(305), true);
+            run[0].SplitTime = RT(263); // +2s behind avg
+            run[1].SplitTime = RT(290); // -4s ahead of avg
 
             AverageResetChanceComponent plugin = new AverageResetChanceComponent(state);
             plugin.Settings.CalculationMode = ResetCalculationMode.AllTime;
@@ -1009,7 +1028,7 @@ namespace LiveSplit.AverageResetChance.Tests
             layout.LayoutComponents.Add(new LayoutComponent("LiveSplit.AverageResetChance.dll", plugin));
 
             TestInvalidator inv = new TestInvalidator();
-            float width = 280f;
+            float width = 230f;
 
             // Warmup & final draw at narrow width matching user's screenshot.
             using (Bitmap bmp = new Bitmap((int)width, 320))
@@ -1058,15 +1077,25 @@ namespace LiveSplit.AverageResetChance.Tests
                 if (isHeader)
                 {
                     headerCount++;
-                    Console.WriteLine("  [DEBUG] Subsplits HEADER[{0}] name=\"{1}\" (X={2:F1} W={3:F1}) time=\"{4}\" (X={5:F1} W={6:F1} AW={7:F1})",
-                        r, nameLbl.Text, nameLbl.X, nameLbl.Width, timeLbl.Text, timeLbl.X, timeLbl.Width, timeLbl.ActualWidth);
+                    SimpleLabel deltaLbl = GetProp(row, "DeltaLabel") as SimpleLabel;
+                    Console.WriteLine("  [DEBUG] Subsplits HEADER[{0}] name=\"{1}\" (X={2:F1} W={3:F1}) delta=\"{4}\" (X={5:F1} W={6:F1} AW={7:F1}) time=\"{8}\" (X={9:F1} W={10:F1} AW={11:F1})",
+                        r, nameLbl.Text, nameLbl.X, nameLbl.Width,
+                        deltaLbl != null ? deltaLbl.Text : "", deltaLbl != null ? deltaLbl.X : 0, deltaLbl != null ? deltaLbl.Width : 0, deltaLbl != null ? deltaLbl.ActualWidth : 0,
+                        timeLbl.Text, timeLbl.X, timeLbl.Width, timeLbl.ActualWidth);
 
                     // Section {Cucklogued} covers segs 0..3: 3 resets out of 10 entered -> 30.0%
                     AssertBadgePresent(timeLbl.Text, "30.0%", "Subsplits Header TimeLabel");
                     AssertTrue(timeLbl.Width >= timeLbl.ActualWidth - 0.5f,
                         "Subsplits header TimeLabel truncated: " + timeLbl.Width + " < " + timeLbl.ActualWidth);
-                    AssertTrue(nameLbl.X + nameLbl.Width <= timeLbl.X + 0.5f,
-                        string.Format("Subsplits header NameLabel (right={0:F1}) overlaps TimeLabel (left={1:F1})", nameLbl.X + nameLbl.Width, timeLbl.X));
+                    float leftHeaderX = timeLbl.X;
+                    if (deltaLbl != null && !string.IsNullOrEmpty(deltaLbl.Text))
+                    {
+                        AssertTrue(deltaLbl.X + deltaLbl.Width <= timeLbl.X + 0.5f,
+                            string.Format("Subsplits header DeltaLabel (right={0:F1}) overlaps TimeLabel (left={1:F1})", deltaLbl.X + deltaLbl.Width, timeLbl.X));
+                        leftHeaderX = Math.Min(leftHeaderX, deltaLbl.X);
+                    }
+                    AssertTrue(nameLbl.X + nameLbl.Width <= leftHeaderX + 0.5f,
+                        string.Format("Subsplits header NameLabel (right={0:F1}) overlaps header right labels (left={1:F1})", nameLbl.X + nameLbl.Width, leftHeaderX));
 
                     // LabelsList on header rows must NOT have badges
                     for (int c = 0; c < labels.Count; c++)
@@ -1087,6 +1116,8 @@ namespace LiveSplit.AverageResetChance.Tests
                             dbg += string.Format(" | col{0}=\"{1}\" (X={2:F1} W={3:F1} AW={4:F1})", c, lbl.Text, lbl.X, lbl.Width, lbl.ActualWidth);
                             if (lbl.Text != null && lbl.Text.Contains("%"))
                             {
+                                if (c == 0)
+                                    throw new Exception("Subsplits Delta col0 should NOT duplicate % badge: " + lbl.Text);
                                 normalBadgedCount++;
                                 AssertTrue(lbl.Width >= lbl.ActualWidth - 0.5f, "Subsplits row truncated: " + lbl.Text);
                                 AssertTrue(lbl.Text.Split('%').Length - 1 == 1, "Duplicate badge: " + lbl.Text);
