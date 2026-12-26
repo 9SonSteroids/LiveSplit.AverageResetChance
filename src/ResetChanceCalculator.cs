@@ -58,7 +58,7 @@ namespace LiveSplit.AverageResetChance
         private bool _dirty = true;
         private RunResetSummary _cachedSummary;
 
-        private const int SignatureRecheckIntervalMs = 500;
+        private const int SignatureRecheckIntervalMs = 5000;
 
         public void Invalidate()
         {

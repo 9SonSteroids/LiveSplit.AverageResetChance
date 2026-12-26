@@ -37,6 +37,40 @@ namespace LiveSplit.AverageResetChance
         // Track metadata caches per component type to keep reflection fast.
         private readonly Dictionary<Type, ComponentReflectionCache> _typeCaches;
 
+        private struct LabelWidthKey : IEquatable<LabelWidthKey>
+        {
+            public Font Font;
+            public bool IsMonospaced;
+            public string Text;
+
+            public bool Equals(LabelWidthKey other)
+            {
+                return object.ReferenceEquals(Font, other.Font)
+                    && IsMonospaced == other.IsMonospaced
+                    && string.Equals(Text, other.Text, StringComparison.Ordinal);
+            }
+
+            public override bool Equals(object obj)
+            {
+                if (obj is LabelWidthKey)
+                    return Equals((LabelWidthKey)obj);
+                return false;
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = Font != null ? Font.GetHashCode() : 0;
+                    h = (h * 397) ^ (IsMonospaced ? 1 : 0);
+                    h = (h * 397) ^ (Text != null ? Text.GetHashCode() : 0);
+                    return h;
+                }
+            }
+        }
+
+        private const int MaxWidthCacheEntries = 1024;
+
         // Zero-allocation fast-path caches.
         private IList<ILayoutComponent> _lastLayoutList;
         private bool _lastAugmentEnabled;
@@ -45,6 +79,9 @@ namespace LiveSplit.AverageResetChance
         private readonly List<bool> _scratchIsAvgCol;
         private readonly List<bool> _scratchUseCumCol;
         private readonly List<bool> _scratchIsPureDeltaCol;
+        private readonly Dictionary<LabelWidthKey, float> _labelWidthCache;
+        private readonly SplitsDrawContext _reusableDrawContext;
+        private readonly List<SplitsDrawRow> _reusableRowPool;
         private IRun _cachedSegMapRun;
         private int _cachedSegMapCount;
         private readonly Dictionary<ISegment, int> _segIndexMap;
@@ -102,6 +139,10 @@ namespace LiveSplit.AverageResetChance
             _scratchIsAvgCol = new List<bool>();
             _scratchUseCumCol = new List<bool>();
             _scratchIsPureDeltaCol = new List<bool>();
+            _labelWidthCache = new Dictionary<LabelWidthKey, float>();
+            _reusableDrawContext = new SplitsDrawContext();
+            _reusableDrawContext.Rows = new List<SplitsDrawRow>();
+            _reusableRowPool = new List<SplitsDrawRow>();
             _segIndexMap = new Dictionary<ISegment, int>();
         }
 
@@ -980,11 +1021,60 @@ namespace LiveSplit.AverageResetChance
             return GetTypeCache(component.GetType()).IsSplitsLike;
         }
 
+        private float MeasureLabelWidthCached(SimpleLabel lbl, Graphics g)
+        {
+            if (lbl == null || string.IsNullOrEmpty(lbl.Text))
+                return 0f;
+
+            LabelWidthKey key;
+            key.Font = lbl.Font;
+            key.IsMonospaced = lbl.IsMonospaced;
+            key.Text = lbl.Text;
+
+            float cached;
+            if (_labelWidthCache.TryGetValue(key, out cached))
+                return cached;
+
+            lbl.SetActualWidth(g);
+            float w = lbl.ActualWidth;
+            if (_labelWidthCache.Count >= MaxWidthCacheEntries)
+                _labelWidthCache.Clear();
+            _labelWidthCache[key] = w;
+            return w;
+        }
+
+        private SplitsDrawRow RentDrawRow(int poolIndex)
+        {
+            while (_reusableRowPool.Count <= poolIndex)
+            {
+                SplitsDrawRow created = new SplitsDrawRow();
+                created.Labels = new List<SimpleLabel>();
+                created.SavedLabelTexts = new List<string>();
+                _reusableRowPool.Add(created);
+            }
+            SplitsDrawRow row = _reusableRowPool[poolIndex];
+            row.Component = null;
+            row.IsLabelsHeader = false;
+            row.IsSubsplitsHeader = false;
+            row.IsVisibleInClip = false;
+            row.NameLabel = null;
+            row.SavedNameText = null;
+            row.TimeLabel = null;
+            row.SavedTimeText = null;
+            row.DeltaLabel = null;
+            row.SavedDeltaText = null;
+            row.Labels.Clear();
+            row.SavedLabelTexts.Clear();
+            return row;
+        }
+
         public sealed class SplitsDrawRow
         {
             public IComponent Component;
             public bool IsLabelsHeader;
             public bool IsSubsplitsHeader;
+            public bool IsVisibleInClip;
+            public float RowY;
             public SimpleLabel NameLabel;
             public string SavedNameText;
             public SimpleLabel TimeLabel;
@@ -1000,17 +1090,18 @@ namespace LiveSplit.AverageResetChance
             public IList OrderedComponents;
             public List<SplitsDrawRow> Rows;
             public int ColumnCount;
+            public bool AnyNormalRowVisible;
             public bool Restored;
         }
 
         /// <summary>
         /// Before SplitsComponent.DrawVertical runs, temporarily clears label texts on rows/headers
-        /// when any column or Subsplits header shows Average Segments. SplitsComponent still draws
-        /// exact native backgrounds, highlights, separators, icons, and configures label
-        /// fonts/colors/Y/height — then EndSplitsVerticalDraw restores and draws aligned,
-        /// un-truncated columns, Subsplits header TimeLabel/DeltaLabel, and split names.
+        /// visible inside clipRegion when any column or Subsplits header shows Average Segments.
+        /// SplitsComponent still draws exact native backgrounds, highlights, separators, icons, and
+        /// configures label fonts/colors/Y/height — then EndSplitsVerticalDraw restores and draws
+        /// aligned, un-truncated columns, Subsplits header TimeLabel/DeltaLabel, and split names.
         /// </summary>
-        public SplitsDrawContext BeginSplitsVerticalDraw(IComponent component, LiveSplitState state)
+        public SplitsDrawContext BeginSplitsVerticalDraw(IComponent component, LiveSplitState state, Graphics g, float width, Region clipRegion)
         {
             if (component == null || state == null || !_settings.AugmentAllAverageDisplays)
                 return null;
@@ -1067,16 +1158,66 @@ namespace LiveSplit.AverageResetChance
                 if (ordered == null || ordered.Count == 0)
                     return null;
 
-                SplitsDrawContext ctx = new SplitsDrawContext();
-                ctx.OrderedComponents = ordered;
-                ctx.Rows = new List<SplitsDrawRow>();
-                ctx.ColumnCount = colCount;
+                bool checkClip = (g != null && clipRegion != null && !clipRegion.IsInfinite(g));
+                float scale = 1f;
+                float offsetX = 0f;
+                float offsetY = 0f;
+                if (checkClip)
+                {
+                    using (System.Drawing.Drawing2D.Matrix mat = g.Transform)
+                    {
+                        float[] elems = mat.Elements;
+                        scale = elems[0];
+                        offsetX = elems[4];
+                        offsetY = elems[5];
+                    }
+                }
 
-                for (int i = 0; i < ordered.Count; i++)
+                SplitsDrawContext ctx = _reusableDrawContext;
+                ctx.OrderedComponents = ordered;
+                ctx.Rows.Clear();
+                ctx.ColumnCount = colCount;
+                ctx.AnyNormalRowVisible = false;
+                ctx.Restored = false;
+
+                int poolIdx = 0;
+                float curY = 0f;
+                int totalComps = ordered.Count;
+
+                for (int i = 0; i < totalComps; i++)
                 {
                     IComponent child = ordered[i] as IComponent;
                     if (child == null)
                         continue;
+
+                    float childHeight = child.VerticalHeight;
+                    float bottomPad = 0f;
+                    if (i + 1 < totalComps)
+                    {
+                        IComponent next = ordered[i + 1] as IComponent;
+                        if (next != null)
+                            bottomPad = Math.Min(next.PaddingTop, child.PaddingBottom) / 2f;
+                    }
+
+                    bool isVisible = true;
+                    if (checkClip)
+                    {
+                        float top = offsetY + curY * scale;
+                        float h = childHeight * scale;
+                        if (h <= 0.5f)
+                        {
+                            isVisible = false;
+                        }
+                        else
+                        {
+                            RectangleF rowBounds = new RectangleF(
+                                offsetX,
+                                top + 0.5f,
+                                width * scale,
+                                h - 1f);
+                            isVisible = clipRegion.IsVisible(rowBounds);
+                        }
+                    }
 
                     Type ct = child.GetType();
                     string cname = ct.Name;
@@ -1086,52 +1227,95 @@ namespace LiveSplit.AverageResetChance
                         ComponentReflectionCache childCache = GetTypeCache(ct);
                         PropertyInfo pSplit = childCache.PropSplit;
                         ISegment split = pSplit != null ? (pSplit.GetValue(child, null) as ISegment) : null;
-                        if (split == null)
-                            continue;
-
-                        bool isSubsplitsHeader = false;
-                        if (childCache.PropHeader != null)
+                        if (split != null)
                         {
-                            object hv = childCache.PropHeader.GetValue(child, null);
-                            if (hv is bool) isSubsplitsHeader = (bool)hv;
-                        }
-
-                        PropertyInfo pName = childCache.PropNameLabel;
-                        SimpleLabel nameLabel = pName != null ? (pName.GetValue(child, null) as SimpleLabel) : null;
-
-                        SplitsDrawRow row = new SplitsDrawRow();
-                        row.Component = child;
-                        row.IsLabelsHeader = false;
-                        row.IsSubsplitsHeader = isSubsplitsHeader;
-                        row.NameLabel = nameLabel;
-                        row.SavedNameText = nameLabel != null ? (nameLabel.Text ?? string.Empty) : null;
-                        row.Labels = new List<SimpleLabel>();
-                        row.SavedLabelTexts = new List<string>();
-
-                        if (nameLabel != null)
-                            nameLabel.Text = string.Empty;
-
-                        if (isSubsplitsHeader)
-                        {
-                            SimpleLabel timeLabel = childCache.PropTimeLabel != null ? (childCache.PropTimeLabel.GetValue(child, null) as SimpleLabel) : null;
-                            SimpleLabel deltaLabel = childCache.PropDeltaLabel != null ? (childCache.PropDeltaLabel.GetValue(child, null) as SimpleLabel) : null;
-
-                            row.TimeLabel = timeLabel;
-                            row.SavedTimeText = timeLabel != null ? (timeLabel.Text ?? string.Empty) : null;
-                            row.DeltaLabel = deltaLabel;
-                            row.SavedDeltaText = deltaLabel != null ? (deltaLabel.Text ?? string.Empty) : null;
-
-                            if (timeLabel != null)
-                                timeLabel.Text = string.Empty;
-                            if (deltaLabel != null)
-                                deltaLabel.Text = string.Empty;
-                        }
-                        else
-                        {
-                            PropertyInfo pLabels = childCache.PropLabelsList;
-                            IList labels = pLabels != null ? (pLabels.GetValue(child, null) as IList) : null;
-                            if (labels != null)
+                            bool isSubsplitsHeader = false;
+                            if (childCache.PropHeader != null)
                             {
+                                object hv = childCache.PropHeader.GetValue(child, null);
+                                if (hv is bool) isSubsplitsHeader = (bool)hv;
+                            }
+
+                            SplitsDrawRow row = RentDrawRow(poolIdx++);
+                            row.Component = child;
+                            row.IsLabelsHeader = false;
+                            row.IsSubsplitsHeader = isSubsplitsHeader;
+                            row.IsVisibleInClip = isVisible;
+                            row.RowY = curY;
+
+                            if (isVisible)
+                            {
+                                PropertyInfo pName = childCache.PropNameLabel;
+                                SimpleLabel nameLabel = pName != null ? (pName.GetValue(child, null) as SimpleLabel) : null;
+                                row.NameLabel = nameLabel;
+                                row.SavedNameText = nameLabel != null ? (nameLabel.Text ?? string.Empty) : null;
+                                if (nameLabel != null)
+                                    nameLabel.Text = string.Empty;
+
+                                if (isSubsplitsHeader)
+                                {
+                                    SimpleLabel timeLabel = childCache.PropTimeLabel != null ? (childCache.PropTimeLabel.GetValue(child, null) as SimpleLabel) : null;
+                                    SimpleLabel deltaLabel = childCache.PropDeltaLabel != null ? (childCache.PropDeltaLabel.GetValue(child, null) as SimpleLabel) : null;
+
+                                    row.TimeLabel = timeLabel;
+                                    row.SavedTimeText = timeLabel != null ? (timeLabel.Text ?? string.Empty) : null;
+                                    row.DeltaLabel = deltaLabel;
+                                    row.SavedDeltaText = deltaLabel != null ? (deltaLabel.Text ?? string.Empty) : null;
+
+                                    if (timeLabel != null)
+                                        timeLabel.Text = string.Empty;
+                                    if (deltaLabel != null)
+                                        deltaLabel.Text = string.Empty;
+                                }
+                                else
+                                {
+                                    ctx.AnyNormalRowVisible = true;
+                                    PropertyInfo pLabels = childCache.PropLabelsList;
+                                    IList labels = pLabels != null ? (pLabels.GetValue(child, null) as IList) : null;
+                                    if (labels != null)
+                                    {
+                                        for (int c = 0; c < labels.Count; c++)
+                                        {
+                                            SimpleLabel lbl = labels[c] as SimpleLabel;
+                                            row.Labels.Add(lbl);
+                                            row.SavedLabelTexts.Add(lbl != null ? (lbl.Text ?? string.Empty) : null);
+                                            if (lbl != null)
+                                                lbl.Text = string.Empty;
+                                        }
+                                    }
+                                }
+                            }
+                            else if (!isSubsplitsHeader)
+                            {
+                                // Keep reference to non-visible normal row labels only for cached column width measurement.
+                                PropertyInfo pLabels = childCache.PropLabelsList;
+                                IList labels = pLabels != null ? (pLabels.GetValue(child, null) as IList) : null;
+                                if (labels != null)
+                                {
+                                    for (int c = 0; c < labels.Count; c++)
+                                        row.Labels.Add(labels[c] as SimpleLabel);
+                                }
+                            }
+
+                            ctx.Rows.Add(row);
+                        }
+                    }
+                    else if (string.Equals(cname, "LabelsComponent", StringComparison.Ordinal))
+                    {
+                        ComponentReflectionCache childCache = GetTypeCache(ct);
+                        PropertyInfo pLabels = childCache.PropLabelsList;
+                        IList labels = pLabels != null ? (pLabels.GetValue(child, null) as IList) : null;
+                        if (labels != null)
+                        {
+                            SplitsDrawRow row = RentDrawRow(poolIdx++);
+                            row.Component = child;
+                            row.IsLabelsHeader = true;
+                            row.IsVisibleInClip = isVisible;
+                            row.RowY = curY;
+
+                            if (isVisible)
+                            {
+                                ctx.AnyNormalRowVisible = true;
                                 for (int c = 0; c < labels.Count; c++)
                                 {
                                     SimpleLabel lbl = labels[c] as SimpleLabel;
@@ -1141,35 +1325,17 @@ namespace LiveSplit.AverageResetChance
                                         lbl.Text = string.Empty;
                                 }
                             }
+                            else
+                            {
+                                for (int c = 0; c < labels.Count; c++)
+                                    row.Labels.Add(labels[c] as SimpleLabel);
+                            }
+
+                            ctx.Rows.Add(row);
                         }
-
-                        ctx.Rows.Add(row);
                     }
-                    else if (string.Equals(cname, "LabelsComponent", StringComparison.Ordinal))
-                    {
-                        ComponentReflectionCache childCache = GetTypeCache(ct);
-                        PropertyInfo pLabels = childCache.PropLabelsList;
-                        IList labels = pLabels != null ? (pLabels.GetValue(child, null) as IList) : null;
-                        if (labels == null)
-                            continue;
 
-                        SplitsDrawRow row = new SplitsDrawRow();
-                        row.Component = child;
-                        row.IsLabelsHeader = true;
-                        row.Labels = new List<SimpleLabel>();
-                        row.SavedLabelTexts = new List<string>();
-
-                        for (int c = 0; c < labels.Count; c++)
-                        {
-                            SimpleLabel lbl = labels[c] as SimpleLabel;
-                            row.Labels.Add(lbl);
-                            row.SavedLabelTexts.Add(lbl != null ? (lbl.Text ?? string.Empty) : null);
-                            if (lbl != null)
-                                lbl.Text = string.Empty;
-                        }
-
-                        ctx.Rows.Add(row);
-                    }
+                    curY += childHeight - (bottomPad * 2f);
                 }
 
                 if (ctx.Rows.Count == 0)
@@ -1192,6 +1358,8 @@ namespace LiveSplit.AverageResetChance
             for (int r = 0; r < ctx.Rows.Count; r++)
             {
                 SplitsDrawRow row = ctx.Rows[r];
+                if (!row.IsVisibleInClip)
+                    continue;
                 if (row.NameLabel != null && row.SavedNameText != null)
                 {
                     row.NameLabel.Text = row.SavedNameText;
@@ -1204,7 +1372,7 @@ namespace LiveSplit.AverageResetChance
                 {
                     row.DeltaLabel.Text = row.SavedDeltaText;
                 }
-                for (int c = 0; c < row.Labels.Count; c++)
+                for (int c = 0; c < row.SavedLabelTexts.Count; c++)
                 {
                     if (row.Labels[c] != null && row.SavedLabelTexts[c] != null)
                     {
@@ -1214,7 +1382,7 @@ namespace LiveSplit.AverageResetChance
             }
         }
 
-        public void EndSplitsVerticalDraw(SplitsDrawContext ctx, Graphics g, LiveSplitState state, float width)
+        public void EndSplitsVerticalDraw(SplitsDrawContext ctx, Graphics g, LiveSplitState state, float width, Region clipRegion)
         {
             if (ctx == null)
                 return;
@@ -1222,7 +1390,7 @@ namespace LiveSplit.AverageResetChance
             // Always restore saved texts first so nothing is ever left blank.
             RestoreSplitsDrawContext(ctx);
 
-            if (g == null || ctx.OrderedComponents == null || ctx.Rows.Count == 0)
+            if (g == null || ctx.Rows.Count == 0)
                 return;
 
             const float RightMargin = 5f;
@@ -1232,149 +1400,129 @@ namespace LiveSplit.AverageResetChance
 
             try
             {
-                // Map component -> row info for O(1) lookup during vertical walk.
-                Dictionary<IComponent, SplitsDrawRow> rowMap = new Dictionary<IComponent, SplitsDrawRow>(ctx.Rows.Count);
-                int maxCols = ctx.ColumnCount;
-                for (int r = 0; r < ctx.Rows.Count; r++)
-                {
-                    SplitsDrawRow row = ctx.Rows[r];
-                    rowMap[row.Component] = row;
-                    if (row.Labels.Count > maxCols)
-                        maxCols = row.Labels.Count;
-                }
+                float[] colWidths = null;
+                float[] colRightEdges = null;
 
-                // 1. Measure uniform column widths across all visible normal rows and column headers.
-                float[] colContentWidths = new float[maxCols];
-                for (int r = 0; r < ctx.Rows.Count; r++)
+                // Only measure uniform LabelsList columns when at least one normal/header-labels row is in clipRegion.
+                // During 60 FPS Subsplits SectionTimer ticks, only the header row is visible so this entire block is skipped!
+                if (ctx.AnyNormalRowVisible)
                 {
-                    SplitsDrawRow row = ctx.Rows[r];
-                    if (row.IsSubsplitsHeader)
-                        continue;
-                    for (int c = 0; c < row.Labels.Count; c++)
+                    int maxCols = ctx.ColumnCount;
+                    for (int r = 0; r < ctx.Rows.Count; r++)
                     {
-                        SimpleLabel lbl = row.Labels[c];
-                        if (lbl == null || string.IsNullOrEmpty(lbl.Text))
-                            continue;
-                        lbl.SetActualWidth(g);
-                        if (lbl.ActualWidth > colContentWidths[c])
-                            colContentWidths[c] = lbl.ActualWidth;
-                    }
-                }
-
-                // 2. Compute exact column widths and right edges right-to-left.
-                float[] colWidths = new float[maxCols];
-                float[] colRightEdges = new float[maxCols];
-                float curRight = width - RightMargin;
-                float leftmostColX = curRight;
-
-                for (int c = maxCols - 1; c >= 0; c--)
-                {
-                    if (colContentWidths[c] <= 0f)
-                        continue;
-
-                    float w = (float)Math.Ceiling(colContentWidths[c] + ColSafetyPad);
-                    colWidths[c] = w;
-                    colRightEdges[c] = curRight;
-                    leftmostColX = curRight - w;
-                    curRight = leftmostColX - ColSpacing;
-                }
-
-                // 3. Walk Components in order matching ComponentRenderer's exact vertical progression.
-                IList comps = ctx.OrderedComponents;
-                float curY = 0f;
-                for (int i = 0; i < comps.Count; i++)
-                {
-                    IComponent child = comps[i] as IComponent;
-                    if (child == null)
-                        continue;
-
-                    float bottomPad = 0f;
-                    if (i + 1 < comps.Count)
-                    {
-                        IComponent next = comps[i + 1] as IComponent;
-                        if (next != null)
-                        {
-                            bottomPad = Math.Min(next.PaddingTop, child.PaddingBottom) / 2f;
-                        }
+                        if (ctx.Rows[r].Labels.Count > maxCols)
+                            maxCols = ctx.Rows[r].Labels.Count;
                     }
 
-                    SplitsDrawRow row;
-                    if (rowMap.TryGetValue(child, out row))
+                    float[] colContentWidths = new float[maxCols];
+                    for (int r = 0; r < ctx.Rows.Count; r++)
                     {
-                        System.Drawing.Drawing2D.GraphicsState gs = g.Save();
-                        g.TranslateTransform(0f, curY);
-
+                        SplitsDrawRow row = ctx.Rows[r];
                         if (row.IsSubsplitsHeader)
+                            continue;
+                        for (int c = 0; c < row.Labels.Count; c++)
                         {
-                            float headerRight = width - RightMargin;
-                            float leftmostHeaderX = headerRight;
-                            bool anyHeaderRight = false;
-
-                            if (row.TimeLabel != null && !string.IsNullOrEmpty(row.TimeLabel.Text))
-                            {
-                                row.TimeLabel.SetActualWidth(g);
-                                float tw = (float)Math.Ceiling(row.TimeLabel.ActualWidth + ColSafetyPad);
-                                row.TimeLabel.HorizontalAlignment = StringAlignment.Far;
-                                row.TimeLabel.Width = tw;
-                                row.TimeLabel.X = headerRight - tw;
-                                row.TimeLabel.Draw(g);
-                                leftmostHeaderX = row.TimeLabel.X;
-                                headerRight = leftmostHeaderX - ColSpacing;
-                                anyHeaderRight = true;
-                            }
-
-                            if (row.DeltaLabel != null && !string.IsNullOrEmpty(row.DeltaLabel.Text))
-                            {
-                                row.DeltaLabel.SetActualWidth(g);
-                                float dw = (float)Math.Ceiling(row.DeltaLabel.ActualWidth + ColSafetyPad);
-                                row.DeltaLabel.HorizontalAlignment = StringAlignment.Far;
-                                row.DeltaLabel.Width = dw;
-                                row.DeltaLabel.X = headerRight - dw;
-                                row.DeltaLabel.Draw(g);
-                                leftmostHeaderX = row.DeltaLabel.X;
-                                anyHeaderRight = true;
-                            }
-
-                            if (row.NameLabel != null && !string.IsNullOrEmpty(row.NameLabel.Text))
-                            {
-                                float rightBound = anyHeaderRight ? (leftmostHeaderX - NameGap) : (width - RightMargin);
-                                row.NameLabel.Width = Math.Max(0f, rightBound - row.NameLabel.X);
-                                row.NameLabel.Draw(g);
-                            }
+                            SimpleLabel lbl = row.Labels[c];
+                            if (lbl == null || string.IsNullOrEmpty(lbl.Text))
+                                continue;
+                            float w = MeasureLabelWidthCached(lbl, g);
+                            if (w > colContentWidths[c])
+                                colContentWidths[c] = w;
                         }
-                        else
-                        {
-                            float rowLeftmostX = width - RightMargin;
-                            bool rowHasAnyCol = false;
-
-                            for (int c = 0; c < row.Labels.Count; c++)
-                            {
-                                SimpleLabel lbl = row.Labels[c];
-                                if (lbl == null || colWidths[c] <= 0f || string.IsNullOrEmpty(lbl.Text))
-                                    continue;
-
-                                lbl.HorizontalAlignment = StringAlignment.Far;
-                                lbl.Width = colWidths[c];
-                                lbl.X = colRightEdges[c] - colWidths[c];
-                                lbl.Draw(g);
-
-                                if (lbl.X < rowLeftmostX)
-                                    rowLeftmostX = lbl.X;
-                                rowHasAnyCol = true;
-                            }
-
-                            if (!row.IsLabelsHeader && row.NameLabel != null && !string.IsNullOrEmpty(row.NameLabel.Text))
-                            {
-                                float rightBound = rowHasAnyCol ? (rowLeftmostX - NameGap) : (width - RightMargin);
-                                row.NameLabel.Width = Math.Max(0f, rightBound - row.NameLabel.X);
-                                row.NameLabel.Draw(g);
-                            }
-                        }
-
-                        g.Restore(gs);
                     }
 
-                    curY += child.VerticalHeight - (bottomPad * 2f);
+                    colWidths = new float[maxCols];
+                    colRightEdges = new float[maxCols];
+                    float curRight = width - RightMargin;
+
+                    for (int c = maxCols - 1; c >= 0; c--)
+                    {
+                        if (colContentWidths[c] <= 0f)
+                            continue;
+
+                        float w = (float)Math.Ceiling(colContentWidths[c] + ColSafetyPad);
+                        colWidths[c] = w;
+                        colRightEdges[c] = curRight;
+                        curRight = (curRight - w) - ColSpacing;
+                    }
+                }
+
+                // Draw only the rows actually visible in clipRegion.
+                for (int r = 0; r < ctx.Rows.Count; r++)
+                {
+                    SplitsDrawRow row = ctx.Rows[r];
+                    if (!row.IsVisibleInClip)
+                        continue;
+
+                    System.Drawing.Drawing2D.GraphicsState gs = g.Save();
+                    g.TranslateTransform(0f, row.RowY);
+
+                    if (row.IsSubsplitsHeader)
+                    {
+                        float headerRight = width - RightMargin;
+                        float leftmostHeaderX = headerRight;
+                        bool anyHeaderRight = false;
+
+                        if (row.TimeLabel != null && !string.IsNullOrEmpty(row.TimeLabel.Text))
+                        {
+                            float tw = (float)Math.Ceiling(MeasureLabelWidthCached(row.TimeLabel, g) + ColSafetyPad);
+                            row.TimeLabel.HorizontalAlignment = StringAlignment.Far;
+                            row.TimeLabel.Width = tw;
+                            row.TimeLabel.X = headerRight - tw;
+                            row.TimeLabel.Draw(g);
+                            leftmostHeaderX = row.TimeLabel.X;
+                            headerRight = leftmostHeaderX - ColSpacing;
+                            anyHeaderRight = true;
+                        }
+
+                        if (row.DeltaLabel != null && !string.IsNullOrEmpty(row.DeltaLabel.Text))
+                        {
+                            float dw = (float)Math.Ceiling(MeasureLabelWidthCached(row.DeltaLabel, g) + ColSafetyPad);
+                            row.DeltaLabel.HorizontalAlignment = StringAlignment.Far;
+                            row.DeltaLabel.Width = dw;
+                            row.DeltaLabel.X = headerRight - dw;
+                            row.DeltaLabel.Draw(g);
+                            leftmostHeaderX = row.DeltaLabel.X;
+                            anyHeaderRight = true;
+                        }
+
+                        if (row.NameLabel != null && !string.IsNullOrEmpty(row.NameLabel.Text))
+                        {
+                            float rightBound = anyHeaderRight ? (leftmostHeaderX - NameGap) : (width - RightMargin);
+                            row.NameLabel.Width = Math.Max(0f, rightBound - row.NameLabel.X);
+                            row.NameLabel.Draw(g);
+                        }
+                    }
+                    else if (colWidths != null)
+                    {
+                        float rowLeftmostX = width - RightMargin;
+                        bool rowHasAnyCol = false;
+
+                        for (int c = 0; c < row.Labels.Count; c++)
+                        {
+                            SimpleLabel lbl = row.Labels[c];
+                            if (lbl == null || colWidths[c] <= 0f || string.IsNullOrEmpty(lbl.Text))
+                                continue;
+
+                            lbl.HorizontalAlignment = StringAlignment.Far;
+                            lbl.Width = colWidths[c];
+                            lbl.X = colRightEdges[c] - colWidths[c];
+                            lbl.Draw(g);
+
+                            if (lbl.X < rowLeftmostX)
+                                rowLeftmostX = lbl.X;
+                            rowHasAnyCol = true;
+                        }
+
+                        if (!row.IsLabelsHeader && row.NameLabel != null && !string.IsNullOrEmpty(row.NameLabel.Text))
+                        {
+                            float rightBound = rowHasAnyCol ? (rowLeftmostX - NameGap) : (width - RightMargin);
+                            row.NameLabel.Width = Math.Max(0f, rightBound - row.NameLabel.X);
+                            row.NameLabel.Draw(g);
+                        }
+                    }
+
+                    g.Restore(gs);
                 }
             }
             catch

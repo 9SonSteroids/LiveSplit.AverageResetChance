@@ -115,12 +115,12 @@ namespace LiveSplit.AverageResetChance
         {
             if (_isSplitsLike)
             {
-                AverageDisplayAugmenter.SplitsDrawContext ctx = _augmenter.BeginSplitsVerticalDraw(_inner, state);
+                AverageDisplayAugmenter.SplitsDrawContext ctx = _augmenter.BeginSplitsVerticalDraw(_inner, state, g, width, clipRegion);
                 try
                 {
                     _inner.DrawVertical(g, state, width, clipRegion);
                     if (ctx != null)
-                        _augmenter.EndSplitsVerticalDraw(ctx, g, state, width);
+                        _augmenter.EndSplitsVerticalDraw(ctx, g, state, width, clipRegion);
                 }
                 finally
                 {

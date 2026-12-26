@@ -72,6 +72,7 @@ namespace LiveSplit.AverageResetChance.Tests
             RunTest("Integration_ToggleOffAndDisposeUnwrap", TestToggleOffAndDispose);
             RunTest("Integration_Subsplits_HeaderAndSubsplits", delegate { TestSubsplitsIntegration(Path.Combine(baseDir, "preview_subsplits.png")); });
             RunTest("Performance_NoRepaintStorm_FastSettingsHash_And_ASLCoexistence", TestPerformanceAndAsl);
+            RunTest("Performance_RunningSubsplits642Attempts_MatchesStockSpeed", TestRunningSubsplitsPerf);
 
             Console.WriteLine();
             Console.WriteLine("TOTAL: {0} passed, {1} failed", _passed, _failed);
@@ -936,6 +937,113 @@ namespace LiveSplit.AverageResetChance.Tests
                 if (!object.ReferenceEquals(lc.Component, plugin))
                     lc.Component.Dispose();
             }
+        }
+
+        private static void TestRunningSubsplitsPerf()
+        {
+            Run run = new Run(new StandardComparisonGeneratorsFactory());
+            Random rng = new Random(42);
+            for (int s = 0; s < 60; s++)
+            {
+                string name = (s % 6 == 5) ? ("{Section" + (s / 6) + "}Final" + s) : ("-Sub" + s);
+                run.AddSegment(name);
+            }
+            for (int a = 1; a <= 642; a++)
+            {
+                int stop = rng.Next(0, 75);
+                if (stop >= 60)
+                {
+                    AddAttempt(run, a, RT(5000 + a % 100));
+                    for (int s = 0; s < 60; s++) run[s].SegmentHistory.Add(a, RT(60 + (s % 30)));
+                }
+                else
+                {
+                    AddAttempt(run, a, default(Time));
+                    for (int s = 0; s < stop; s++) run[s].SegmentHistory.Add(a, RT(60 + (s % 30)));
+                }
+            }
+            run.AttemptCount = 642;
+            new AverageSegmentsComparisonGenerator(run).Generate(TimingMethod.RealTime);
+
+            Layout layout = new Layout();
+            layout.Settings = new LiveSplit.Options.SettingsFactories.StandardLayoutSettingsFactory().Create();
+            LiveSplitState state = new LiveSplitState(run, null, layout, null, null);
+            state.LayoutSettings = layout.Settings;
+            state.CurrentComparison = AverageSegmentsComparisonGenerator.ComparisonName;
+            state.CurrentTimingMethod = TimingMethod.RealTime;
+            state.CurrentPhase = TimerPhase.Running;
+            state.CurrentSplitIndex = 8;
+            state.AttemptStarted = new AtomicDateTime(DateTime.UtcNow - TimeSpan.FromSeconds(400), true);
+
+            IComponent sub = LoadRealComponent("LiveSplit.Subsplits.dll", state);
+            object ss = GetProp(sub, "Settings");
+            SetProp(ss, "ShowHeader", true);
+            SetProp(ss, "HeaderTimes", true);
+            SetProp(ss, "SectionTimer", true);
+            SetProp(ss, "VisualSplitCount", 8);
+
+            AverageResetChanceComponent plugin = new AverageResetChanceComponent(state);
+            layout.LayoutComponents.Add(new LayoutComponent("LiveSplit.Subsplits.dll", sub));
+            layout.LayoutComponents.Add(new LayoutComponent("LiveSplit.AverageResetChance.dll", plugin));
+
+            // Verify OnSplit on an intermediate split does NOT invalidate the cached summary.
+            RunResetSummary sBefore = plugin.Calculator.GetSummary(run, TimingMethod.RealTime, plugin.Settings.CalculationMode, ResetChanceCalculator.DefaultWeight, plugin.Settings.RecentAttemptsCount);
+            MethodInfo onSplitMethod = plugin.GetType().GetMethod("OnSplit", BindingFlags.NonPublic | BindingFlags.Instance);
+            AssertTrue(onSplitMethod != null, "OnSplit handler exists");
+            onSplitMethod.Invoke(plugin, new object[] { state, EventArgs.Empty });
+            RunResetSummary sAfter = plugin.Calculator.GetSummary(run, TimingMethod.RealTime, plugin.Settings.CalculationMode, ResetChanceCalculator.DefaultWeight, plugin.Settings.RecentAttemptsCount);
+            AssertTrue(object.ReferenceEquals(sBefore, sAfter), "Intermediate OnSplit must NOT trigger summary recomputation");
+
+            using (Bitmap bmp = new Bitmap(230, 300))
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (Region fullClip = new Region())
+            using (Region headerClip = new Region(new RectangleF(0, 0, 230, 26)))
+            {
+                fullClip.MakeInfinite();
+                for (int i = 0; i < 3; i++)
+                {
+                    foreach (ILayoutComponent lc in layout.LayoutComponents)
+                        lc.Component.Update(null, state, 230, lc.Component.VerticalHeight, LayoutMode.Vertical);
+                    foreach (ILayoutComponent lc in layout.LayoutComponents)
+                        lc.Component.DrawVertical(g, state, 230, fullClip);
+                }
+
+                IComponent wrappedSub = layout.LayoutComponents[0].Component;
+                // Warm up both paths once before timing so JIT/GDI+ font caches are identical.
+                sub.Update(null, state, 230, sub.VerticalHeight, LayoutMode.Vertical);
+                sub.DrawVertical(g, state, 230, headerClip);
+                wrappedSub.Update(null, state, 230, wrappedSub.VerticalHeight, LayoutMode.Vertical);
+                wrappedSub.DrawVertical(g, state, 230, headerClip);
+
+                System.Diagnostics.Stopwatch swStock = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 200; i++)
+                {
+                    sub.Update(null, state, 230, sub.VerticalHeight, LayoutMode.Vertical);
+                    sub.DrawVertical(g, state, 230, headerClip);
+                }
+                swStock.Stop();
+
+                System.Diagnostics.Stopwatch swWrapped = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 200; i++)
+                {
+                    wrappedSub.Update(null, state, 230, wrappedSub.VerticalHeight, LayoutMode.Vertical);
+                    wrappedSub.DrawVertical(g, state, 230, headerClip);
+                }
+                swWrapped.Stop();
+
+                double wrappedPerFrame = swWrapped.ElapsedMilliseconds / 200.0;
+                double stockPerFrame = swStock.ElapsedMilliseconds / 200.0;
+                double overheadPerFrame = wrappedPerFrame - stockPerFrame;
+                Console.WriteLine("  [BENCH] 200x running Subsplits header-clip: WRAPPED={0} ms ({1:F2} ms/f) vs STOCK={2} ms ({3:F2} ms/f) | overhead={4:+0.00;-0.00;0.00} ms/f",
+                    swWrapped.ElapsedMilliseconds, wrappedPerFrame, swStock.ElapsedMilliseconds, stockPerFrame, overheadPerFrame);
+
+                AssertTrue(overheadPerFrame < 2.5, string.Format("Plugin overhead too high: {0:F2} ms/frame (must be < 2.5 ms/frame)", overheadPerFrame));
+                AssertTrue(swWrapped.ElapsedMilliseconds < (swStock.ElapsedMilliseconds * 2 + 150),
+                    string.Format("WRAPPED ({0} ms) more than 2x+150ms slower than STOCK ({1} ms)", swWrapped.ElapsedMilliseconds, swStock.ElapsedMilliseconds));
+            }
+
+            plugin.Dispose();
+            sub.Dispose();
         }
 
         private static void TestSubsplitsIntegration(string previewPngPath)

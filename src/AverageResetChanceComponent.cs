@@ -102,11 +102,8 @@ namespace LiveSplit.AverageResetChance
 
             if (_state != null)
             {
-                _state.OnSplit += OnRunDataChanged;
+                _state.OnSplit += OnSplit;
                 _state.OnReset += OnReset;
-                _state.OnUndoSplit += OnRunDataChanged;
-                _state.OnSkipSplit += OnRunDataChanged;
-                _state.OnStart += OnRunDataChanged;
                 _state.RunManuallyModified += OnRunDataChanged;
             }
         }
@@ -115,6 +112,15 @@ namespace LiveSplit.AverageResetChance
         {
             _settingsDirty = true;
             _calculator.Invalidate();
+        }
+
+        private void OnSplit(object sender, EventArgs e)
+        {
+            // Only the final split appends a completed attempt to history.
+            if (_state != null && _state.CurrentPhase == TimerPhase.Ended)
+            {
+                _calculator.Invalidate();
+            }
         }
 
         private void OnRunDataChanged(object sender, EventArgs e)
@@ -338,11 +344,8 @@ namespace LiveSplit.AverageResetChance
 
             if (_state != null)
             {
-                _state.OnSplit -= OnRunDataChanged;
+                _state.OnSplit -= OnSplit;
                 _state.OnReset -= OnReset;
-                _state.OnUndoSplit -= OnRunDataChanged;
-                _state.OnSkipSplit -= OnRunDataChanged;
-                _state.OnStart -= OnRunDataChanged;
                 _state.RunManuallyModified -= OnRunDataChanged;
             }
 
