@@ -4,6 +4,12 @@ A LiveSplit component plugin that fixes the biggest problem with LiveSplit's **A
 
 This plugin computes **whole-run**, **per-segment**, and **per-section** (Subsplits) reset chances from your split history, displays them in a configurable layout component, and automatically appends the reset chance `%` inline **everywhere an average is displayed** in your LiveSplit layout.
 
+## Preview
+
+| Splits & Layout Components | Subsplits Section Headers |
+| :---: | :---: |
+| ![Splits and layout components showing inline reset percentages](docs/screenshot-layout.png) | ![Subsplits section header and subsplits showing reset percentages](docs/screenshot-subsplits.png) |
+
 ## Installation
 
 1. Download `LiveSplit.AverageResetChance.dll` from the [latest release](https://github.com/9SonSteroids/LiveSplit.AverageResetChance/releases/latest).
