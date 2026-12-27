@@ -13,6 +13,17 @@ namespace LiveSplit.AverageResetChance
 {
     public class AverageResetChanceComponent : IComponent
     {
+        private static readonly string[] AltRunReset = new string[] { "Run Reset", "Reset Chance", "Reset %" };
+        private static readonly string[] AltRunSurvival = new string[] { "Run Survival", "Survival Chance", "Survival %" };
+        private static readonly string[] AltSegReset = new string[] { "Seg Reset", "Segment Reset", "Reset %" };
+        private static readonly string[] AltSegSurvival = new string[] { "Seg Survival", "Segment Survival", "Survival %" };
+        private static readonly string[] AltRemReset = new string[] { "Rem Reset", "Remaining %", "Reset %" };
+        private static readonly string[] AltRemSurvival = new string[] { "Rem Survival", "Remaining %", "Survival %" };
+        private static readonly string[] AltBothRunReset = new string[] { "Reset (R/S)", "Avg Reset", "Reset %" };
+        private static readonly string[] AltBothRunSurvival = new string[] { "Survival (R/S)", "Avg Survival", "Survival %" };
+        private static readonly string[] AltAvgReset = new string[] { "Avg Reset", "Reset Chance", "Reset %" };
+        private static readonly string[] AltAvgSurvival = new string[] { "Avg Survival", "Survival Chance", "Survival %" };
+
         private readonly LiveSplitState _state;
         private readonly ResetChanceCalculator _calculator;
         private readonly AverageDisplayAugmenter _augmenter;
@@ -255,7 +266,7 @@ namespace LiveSplit.AverageResetChance
             {
                 case ComponentDisplayMode.WholeRunOnly:
                     nameText = "Run " + metricWord + " Chance";
-                    altNames = new string[] { "Run " + metricWord, metricWord + " Chance", metricWord + " %" };
+                    altNames = survival ? AltRunSurvival : AltRunReset;
                     valueText = FormatTimeAndChance(
                         summary != null ? summary.WholeRunAverageTime : null,
                         summary != null ? summary.WholeRunResetChance : null);
@@ -263,7 +274,7 @@ namespace LiveSplit.AverageResetChance
 
                 case ComponentDisplayMode.CurrentSegmentOnly:
                     nameText = "Seg " + metricWord + " Chance";
-                    altNames = new string[] { "Seg " + metricWord, "Segment " + metricWord, metricWord + " %" };
+                    altNames = survival ? AltSegSurvival : AltSegReset;
                     if (hasCurrentSeg)
                     {
                         SegmentResetStats seg = summary.Segments[curIdx];
@@ -277,7 +288,7 @@ namespace LiveSplit.AverageResetChance
 
                 case ComponentDisplayMode.RemainingRunOnly:
                     nameText = "Rem " + metricWord + " Chance";
-                    altNames = new string[] { "Rem " + metricWord, "Remaining %", metricWord + " %" };
+                    altNames = survival ? AltRemSurvival : AltRemReset;
                     if (isRunning && hasCurrentSeg)
                     {
                         valueText = FormatChanceOrDash(summary.Segments[curIdx].RemainingResetChance);
@@ -293,7 +304,7 @@ namespace LiveSplit.AverageResetChance
                     if (isRunning && hasCurrentSeg)
                     {
                         nameText = "Avg " + metricWord + " (Run / Seg)";
-                        altNames = new string[] { metricWord + " (R/S)", "Avg " + metricWord, metricWord + " %" };
+                        altNames = survival ? AltBothRunSurvival : AltBothRunReset;
                         string runStr = FormatChanceOrDash(summary.WholeRunResetChance);
                         string segStr = FormatChanceOrDash(summary.Segments[curIdx].SegmentResetChance);
                         valueText = runStr + " / " + segStr;
@@ -301,7 +312,7 @@ namespace LiveSplit.AverageResetChance
                     else
                     {
                         nameText = "Average " + metricWord + " Chance";
-                        altNames = new string[] { "Avg " + metricWord, metricWord + " Chance", metricWord + " %" };
+                        altNames = survival ? AltAvgSurvival : AltAvgReset;
                         valueText = FormatTimeAndChance(
                             summary != null ? summary.WholeRunAverageTime : null,
                             summary != null ? summary.WholeRunResetChance : null);

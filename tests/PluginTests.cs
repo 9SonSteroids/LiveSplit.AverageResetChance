@@ -1037,9 +1037,33 @@ namespace LiveSplit.AverageResetChance.Tests
                 Console.WriteLine("  [BENCH] 200x running Subsplits header-clip: WRAPPED={0} ms ({1:F2} ms/f) vs STOCK={2} ms ({3:F2} ms/f) | overhead={4:+0.00;-0.00;0.00} ms/f",
                     swWrapped.ElapsedMilliseconds, wrappedPerFrame, swStock.ElapsedMilliseconds, stockPerFrame, overheadPerFrame);
 
-                AssertTrue(overheadPerFrame < 2.5, string.Format("Plugin overhead too high: {0:F2} ms/frame (must be < 2.5 ms/frame)", overheadPerFrame));
+                AssertTrue(overheadPerFrame < 1.5, string.Format("Header-clip plugin overhead too high: {0:F2} ms/frame (must be < 1.5 ms/frame)", overheadPerFrame));
                 AssertTrue(swWrapped.ElapsedMilliseconds < (swStock.ElapsedMilliseconds * 2 + 150),
                     string.Format("WRAPPED ({0} ms) more than 2x+150ms slower than STOCK ({1} ms)", swWrapped.ElapsedMilliseconds, swStock.ElapsedMilliseconds));
+
+                // FULL-CLIP benchmark (simulates Win32 rcPaint union of Subsplits header + DetailedTimer!)
+                System.Diagnostics.Stopwatch swStockFull = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 100; i++)
+                {
+                    sub.Update(null, state, 230, sub.VerticalHeight, LayoutMode.Vertical);
+                    sub.DrawVertical(g, state, 230, fullClip);
+                }
+                swStockFull.Stop();
+
+                System.Diagnostics.Stopwatch swWrappedFull = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 100; i++)
+                {
+                    wrappedSub.Update(null, state, 230, wrappedSub.VerticalHeight, LayoutMode.Vertical);
+                    wrappedSub.DrawVertical(g, state, 230, fullClip);
+                }
+                swWrappedFull.Stop();
+
+                Console.WriteLine("  [BENCH] 100x running Subsplits FULL-CLIP:   WRAPPED={0} ms ({1:F2} ms/f) vs STOCK={2} ms ({3:F2} ms/f)",
+                    swWrappedFull.ElapsedMilliseconds, swWrappedFull.ElapsedMilliseconds / 100.0,
+                    swStockFull.ElapsedMilliseconds, swStockFull.ElapsedMilliseconds / 100.0);
+
+                AssertTrue(swWrappedFull.ElapsedMilliseconds <= (swStockFull.ElapsedMilliseconds * 1.15 + 150),
+                    string.Format("FULL-CLIP WRAPPED ({0} ms) slower than STOCK ({1} ms)", swWrappedFull.ElapsedMilliseconds, swStockFull.ElapsedMilliseconds));
             }
 
             plugin.Dispose();

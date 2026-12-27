@@ -16,6 +16,8 @@ namespace LiveSplit.AverageResetChance
         {
             public string BaseText;
             public string AppliedSuffix;
+            public string LastBaseText;
+            public string LastSuffix;
             public string LastFinalText;
         }
 
@@ -983,14 +985,26 @@ namespace LiveSplit.AverageResetChance
                 || string.Equals(baseText.Trim(), "-", StringComparison.Ordinal)
                 || string.Equals(baseText.Trim(), "—", StringComparison.Ordinal);
 
-            string finalText = suppress ? baseText : (baseText + suffix);
+            string appliedSuffix = suppress ? string.Empty : suffix;
+            string finalText;
+            if (st.LastFinalText != null
+                && string.Equals(st.LastBaseText, baseText, StringComparison.Ordinal)
+                && string.Equals(st.LastSuffix, appliedSuffix, StringComparison.Ordinal))
+            {
+                finalText = st.LastFinalText;
+            }
+            else
+            {
+                finalText = suppress ? baseText : (baseText + appliedSuffix);
+            }
+
             if (suppress)
             {
                 st.AppliedSuffix = string.Empty;
             }
             else
             {
-                st.AppliedSuffix = suffix;
+                st.AppliedSuffix = appliedSuffix;
                 if (_trackedLabelSet.Add(label))
                 {
                     _trackedLabels.Add(new WeakReference(label));
@@ -1005,7 +1019,10 @@ namespace LiveSplit.AverageResetChance
             // Only request an invalidation/repaint when the final rendered text actually changed
             // relative to what we previously rendered. This prevents 60 FPS repaint storms when
             // inner components overwrite label.Text with raw text every tick.
-            if (!string.Equals(st.LastFinalText, finalText, StringComparison.Ordinal))
+            bool changed = !string.Equals(st.LastFinalText, finalText, StringComparison.Ordinal);
+            st.LastBaseText = baseText;
+            st.LastSuffix = appliedSuffix;
+            if (changed)
             {
                 st.LastFinalText = finalText;
                 return true;
@@ -1021,26 +1038,56 @@ namespace LiveSplit.AverageResetChance
             return GetTypeCache(component.GetType()).IsSplitsLike;
         }
 
-        private float MeasureLabelWidthCached(SimpleLabel lbl, Graphics g)
+        private float MeasureLabelWidthFast(SimpleLabel lbl, Graphics g)
         {
             if (lbl == null || string.IsNullOrEmpty(lbl.Text))
                 return 0f;
 
+            // Measure proportionally (IsMonospaced=false) because SimpleLabel.Draw is ~31x slower
+            // when drawing character-by-character in monospace mode.
             LabelWidthKey key;
             key.Font = lbl.Font;
-            key.IsMonospaced = lbl.IsMonospaced;
+            key.IsMonospaced = false;
             key.Text = lbl.Text;
 
             float cached;
             if (_labelWidthCache.TryGetValue(key, out cached))
                 return cached;
 
-            lbl.SetActualWidth(g);
-            float w = lbl.ActualWidth;
+            bool prevMono = lbl.IsMonospaced;
+            float w;
+            try
+            {
+                lbl.IsMonospaced = false;
+                lbl.SetActualWidth(g);
+                w = lbl.ActualWidth;
+            }
+            finally
+            {
+                lbl.IsMonospaced = prevMono;
+            }
+
             if (_labelWidthCache.Count >= MaxWidthCacheEntries)
                 _labelWidthCache.Clear();
             _labelWidthCache[key] = w;
             return w;
+        }
+
+        private static void DrawLabelFast(SimpleLabel lbl, Graphics g, float x, float width)
+        {
+            bool prevMono = lbl.IsMonospaced;
+            try
+            {
+                lbl.IsMonospaced = false;
+                lbl.HorizontalAlignment = StringAlignment.Far;
+                lbl.Width = width;
+                lbl.X = x;
+                lbl.Draw(g);
+            }
+            finally
+            {
+                lbl.IsMonospaced = prevMono;
+            }
         }
 
         private SplitsDrawRow RentDrawRow(int poolIndex)
@@ -1425,7 +1472,7 @@ namespace LiveSplit.AverageResetChance
                             SimpleLabel lbl = row.Labels[c];
                             if (lbl == null || string.IsNullOrEmpty(lbl.Text))
                                 continue;
-                            float w = MeasureLabelWidthCached(lbl, g);
+                            float w = MeasureLabelWidthFast(lbl, g);
                             if (w > colContentWidths[c])
                                 colContentWidths[c] = w;
                         }
@@ -1465,11 +1512,8 @@ namespace LiveSplit.AverageResetChance
 
                         if (row.TimeLabel != null && !string.IsNullOrEmpty(row.TimeLabel.Text))
                         {
-                            float tw = (float)Math.Ceiling(MeasureLabelWidthCached(row.TimeLabel, g) + ColSafetyPad);
-                            row.TimeLabel.HorizontalAlignment = StringAlignment.Far;
-                            row.TimeLabel.Width = tw;
-                            row.TimeLabel.X = headerRight - tw;
-                            row.TimeLabel.Draw(g);
+                            float tw = (float)Math.Ceiling(MeasureLabelWidthFast(row.TimeLabel, g) + ColSafetyPad);
+                            DrawLabelFast(row.TimeLabel, g, headerRight - tw, tw);
                             leftmostHeaderX = row.TimeLabel.X;
                             headerRight = leftmostHeaderX - ColSpacing;
                             anyHeaderRight = true;
@@ -1477,11 +1521,8 @@ namespace LiveSplit.AverageResetChance
 
                         if (row.DeltaLabel != null && !string.IsNullOrEmpty(row.DeltaLabel.Text))
                         {
-                            float dw = (float)Math.Ceiling(MeasureLabelWidthCached(row.DeltaLabel, g) + ColSafetyPad);
-                            row.DeltaLabel.HorizontalAlignment = StringAlignment.Far;
-                            row.DeltaLabel.Width = dw;
-                            row.DeltaLabel.X = headerRight - dw;
-                            row.DeltaLabel.Draw(g);
+                            float dw = (float)Math.Ceiling(MeasureLabelWidthFast(row.DeltaLabel, g) + ColSafetyPad);
+                            DrawLabelFast(row.DeltaLabel, g, headerRight - dw, dw);
                             leftmostHeaderX = row.DeltaLabel.X;
                             anyHeaderRight = true;
                         }
@@ -1504,10 +1545,7 @@ namespace LiveSplit.AverageResetChance
                             if (lbl == null || colWidths[c] <= 0f || string.IsNullOrEmpty(lbl.Text))
                                 continue;
 
-                            lbl.HorizontalAlignment = StringAlignment.Far;
-                            lbl.Width = colWidths[c];
-                            lbl.X = colRightEdges[c] - colWidths[c];
-                            lbl.Draw(g);
+                            DrawLabelFast(lbl, g, colRightEdges[c] - colWidths[c], colWidths[c]);
 
                             if (lbl.X < rowLeftmostX)
                                 rowLeftmostX = lbl.X;
